@@ -15,17 +15,19 @@ import java.nio.channels.SocketChannel;
 import java.util.ArrayDeque;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 
 public final class KafkaBrokerServer implements Closeable {
     private static final class ConnState {
-        ByteBuffer lenBuf = ByteBuffer.allocate(4);
+        final ByteBuffer lenBuf = ByteBuffer.allocate(4);
         ByteBuffer bodyBuf = null;
         final Queue<ByteBuffer> writeQueue = new ArrayDeque<>();
     }
 
     private final TopicManager topics;
     private final OffsetStore offsetStore;
+    private final ConsumerGroupCoordinator coordinator;
     private final Selector selector;
     private final ServerSocketChannel serverChan;
     private final int port;
@@ -33,8 +35,19 @@ public final class KafkaBrokerServer implements Closeable {
     private final Thread loopThread;
 
     public KafkaBrokerServer(String host, int bindPort, TopicManager topics, OffsetStore offsetStore) throws IOException {
+        this(host, bindPort, topics, offsetStore, new ConsumerGroupCoordinator());
+    }
+
+    public KafkaBrokerServer(
+        String host,
+        int bindPort,
+        TopicManager topics,
+        OffsetStore offsetStore,
+        ConsumerGroupCoordinator coordinator
+    ) throws IOException {
         this.topics = topics;
         this.offsetStore = offsetStore;
+        this.coordinator = coordinator;
         this.selector = Selector.open();
         this.serverChan = ServerSocketChannel.open();
         this.serverChan.configureBlocking(false);
@@ -49,6 +62,14 @@ public final class KafkaBrokerServer implements Closeable {
         return port;
     }
 
+    private void closeKey(SelectionKey key) {
+        try {
+            key.cancel();
+            key.channel().close();
+        } catch (IOException ignored) {
+        }
+    }
+
     private void eventLoop() {
         while (running) {
             try {
@@ -58,11 +79,17 @@ public final class KafkaBrokerServer implements Closeable {
                     SelectionKey key = it.next();
                     it.remove();
                     if (!key.isValid()) continue;
-                    if (key.isAcceptable()) {
-                        handleAccept();
-                    } else {
-                        if (key.isReadable()) handleRead(key);
-                        if (key.isValid() && key.isWritable()) handleWrite(key);
+                    try {
+                        if (key.isAcceptable()) {
+                            handleAccept();
+                        } else {
+                            if (key.isReadable()) handleRead(key);
+                            if (key.isValid() && key.isWritable()) handleWrite(key);
+                        }
+                    } catch (IOException | RuntimeException clientErr) {
+                        if (key.channel() != serverChan) {
+                            closeKey(key);
+                        }
                     }
                 }
             } catch (IOException ignored) {
@@ -83,35 +110,41 @@ public final class KafkaBrokerServer implements Closeable {
         SocketChannel ch = (SocketChannel) key.channel();
         ConnState st = (ConnState) key.attachment();
 
-        if (st.bodyBuf == null) {
-            int n = ch.read(st.lenBuf);
+        for (int frames = 0; frames < 16; frames++) {
+            if (st.bodyBuf == null) {
+                int n = ch.read(st.lenBuf);
+                if (n < 0) {
+                    closeKey(key);
+                    return;
+                }
+                if (n == 0 || st.lenBuf.hasRemaining()) {
+                    return;
+                }
+                st.lenBuf.flip();
+                int frameLen = st.lenBuf.getInt();
+                st.lenBuf.clear();
+                if (frameLen <= 0 || frameLen > Protocol.MAX_FRAME_BYTES) {
+                    closeKey(key);
+                    return;
+                }
+                st.bodyBuf = ByteBuffer.allocate(frameLen);
+            }
+
+            int n = ch.read(st.bodyBuf);
             if (n < 0) {
-                ch.close();
+                closeKey(key);
                 return;
             }
-            if (st.lenBuf.hasRemaining()) return;
-            st.lenBuf.flip();
-            int frameLen = st.lenBuf.getInt();
-            st.lenBuf.clear();
-            if (frameLen <= 0 || frameLen > 16 * 1024 * 1024) {
-                ch.close();
+            if (st.bodyBuf.hasRemaining()) {
                 return;
             }
-            st.bodyBuf = ByteBuffer.allocate(frameLen);
-        }
 
-        int n = ch.read(st.bodyBuf);
-        if (n < 0) {
-            ch.close();
-            return;
+            byte[] req = st.bodyBuf.array();
+            st.bodyBuf = null;
+            byte[] resp = processRequest(req);
+            st.writeQueue.add(Protocol.wrapFrame(resp));
+            key.interestOps(key.interestOps() | SelectionKey.OP_WRITE);
         }
-        if (st.bodyBuf.hasRemaining()) return;
-
-        byte[] req = st.bodyBuf.array();
-        st.bodyBuf = null;
-        byte[] resp = processRequest(req);
-        st.writeQueue.add(Protocol.wrapFrame(resp));
-        key.interestOps(key.interestOps() | SelectionKey.OP_WRITE);
     }
 
     private void handleWrite(SelectionKey key) throws IOException {
@@ -185,13 +218,74 @@ public final class KafkaBrokerServer implements Closeable {
                     dos.flush();
                     return Protocol.buildOk(bodyOut.toByteArray());
                 }
+                case Protocol.OP_JOIN_GROUP -> {
+                    String group = Protocol.readString(dis);
+                    String topic = Protocol.readString(dis);
+                    String memberId = Protocol.readString(dis);
+                    int partCount = topics.partitionCount(topic);
+                    ConsumerGroupCoordinator.JoinResult joined = coordinator.join(group, topic, memberId, partCount);
+                    dos.writeInt(joined.generationId());
+                    Protocol.writeString(dos, joined.memberId());
+                    dos.writeInt(joined.assignedPartitions().size());
+                    for (int p : joined.assignedPartitions()) {
+                        dos.writeInt(p);
+                    }
+                    dos.flush();
+                    return Protocol.buildOk(bodyOut.toByteArray());
+                }
+                case Protocol.OP_LEAVE_GROUP -> {
+                    String group = Protocol.readString(dis);
+                    String memberId = Protocol.readString(dis);
+                    String topic = coordinator.topicForGroup(group);
+                    int partCount = (topic == null) ? 0 : topics.partitionCount(topic);
+                    int gen = coordinator.leave(group, memberId, partCount);
+                    dos.writeInt(gen);
+                    dos.flush();
+                    return Protocol.buildOk(bodyOut.toByteArray());
+                }
+                case Protocol.OP_DESCRIBE_GROUP -> {
+                    String group = Protocol.readString(dis);
+                    ConsumerGroupCoordinator.GroupDescription desc = coordinator.describe(group, topics, offsetStore);
+                    Protocol.writeString(dos, desc.topic());
+                    dos.writeInt(desc.generationId());
+                    dos.writeInt(desc.assignments().size());
+                    for (var entry : desc.assignments().entrySet()) {
+                        Protocol.writeString(dos, entry.getKey());
+                        dos.writeInt(entry.getValue().size());
+                        for (int p : entry.getValue()) {
+                            dos.writeInt(p);
+                        }
+                    }
+                    dos.writeInt(desc.progress().size());
+                    for (var prog : desc.progress()) {
+                        dos.writeInt(prog.partition());
+                        dos.writeLong(prog.committedOffset());
+                        dos.writeLong(prog.endOffset());
+                        dos.writeLong(prog.lag());
+                    }
+                    dos.flush();
+                    return Protocol.buildOk(bodyOut.toByteArray());
+                }
+                case Protocol.OP_LIST_TOPICS -> {
+                    Map<String, List<Long>> map = topics.listTopics();
+                    dos.writeInt(map.size());
+                    for (var entry : map.entrySet()) {
+                        Protocol.writeString(dos, entry.getKey());
+                        dos.writeInt(entry.getValue().size());
+                        for (long endOff : entry.getValue()) {
+                            dos.writeLong(endOff);
+                        }
+                    }
+                    dos.flush();
+                    return Protocol.buildOk(bodyOut.toByteArray());
+                }
                 default -> {
                     return Protocol.buildError("Unsupported opcode: " + op);
                 }
             }
-        } catch (IOException e) {
+        } catch (IOException | IllegalArgumentException e) {
             try {
-                return Protocol.buildError(e.getMessage());
+                return Protocol.buildError(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
             } catch (IOException ignored) {
                 return new byte[]{1};
             }
@@ -208,7 +302,10 @@ public final class KafkaBrokerServer implements Closeable {
             Thread.currentThread().interrupt();
         }
         for (SelectionKey k : selector.keys()) {
-            k.channel().close();
+            try {
+                k.channel().close();
+            } catch (IOException ignored) {
+            }
         }
         selector.close();
         serverChan.close();

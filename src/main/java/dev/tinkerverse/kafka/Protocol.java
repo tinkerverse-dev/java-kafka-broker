@@ -13,6 +13,13 @@ public final class Protocol {
     public static final byte OP_COMMIT_OFFSET = 3;
     public static final byte OP_FETCH_OFFSET = 4;
     public static final byte OP_METADATA = 5;
+    public static final byte OP_JOIN_GROUP = 6;
+    public static final byte OP_LEAVE_GROUP = 7;
+    public static final byte OP_DESCRIBE_GROUP = 8;
+    public static final byte OP_LIST_TOPICS = 9;
+
+    public static final int MAX_FRAME_BYTES = 16 * 1024 * 1024;
+    public static final int MAX_FIELD_BYTES = 4 * 1024 * 1024;
 
     private Protocol() {}
 
@@ -29,14 +36,18 @@ public final class Protocol {
     }
 
     public static String readString(DataInputStream dis) throws IOException {
-        int len = dis.readInt();
-        byte[] b = dis.readNBytes(len);
+        byte[] b = readBytes(dis);
         return new String(b, StandardCharsets.UTF_8);
     }
 
     public static byte[] readBytes(DataInputStream dis) throws IOException {
         int len = dis.readInt();
-        return dis.readNBytes(len);
+        if (len < 0 || len > MAX_FIELD_BYTES) {
+            throw new IOException("Invalid field length: " + len);
+        }
+        byte[] b = new byte[len];
+        dis.readFully(b);
+        return b;
     }
 
     public static ByteBuffer wrapFrame(byte[] payload) {
@@ -62,7 +73,7 @@ public final class Protocol {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         DataOutputStream dos = new DataOutputStream(baos);
         dos.writeByte(1);
-        writeString(dos, msg);
+        writeString(dos, msg == null ? "internal error" : msg);
         dos.flush();
         return baos.toByteArray();
     }

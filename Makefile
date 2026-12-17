@@ -6,6 +6,7 @@ MAIN_SRCS = \
 	src/main/java/dev/tinkerverse/kafka/SegmentLog.java \
 	src/main/java/dev/tinkerverse/kafka/TopicManager.java \
 	src/main/java/dev/tinkerverse/kafka/OffsetStore.java \
+	src/main/java/dev/tinkerverse/kafka/ConsumerGroupCoordinator.java \
 	src/main/java/dev/tinkerverse/kafka/Protocol.java \
 	src/main/java/dev/tinkerverse/kafka/KafkaBrokerServer.java \
 	src/main/java/dev/tinkerverse/kafka/KafkaClient.java \

@@ -8,7 +8,10 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.Socket;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 public final class KafkaClient implements Closeable {
     private final Socket socket;
@@ -28,7 +31,11 @@ public final class KafkaClient implements Closeable {
         out.flush();
 
         int respLen = in.readInt();
-        byte[] respBytes = in.readNBytes(respLen);
+        if (respLen <= 0 || respLen > Protocol.MAX_FRAME_BYTES) {
+            throw new IOException("Invalid response frame length: " + respLen);
+        }
+        byte[] respBytes = new byte[respLen];
+        in.readFully(respBytes);
         DataInputStream dis = new DataInputStream(new ByteArrayInputStream(respBytes));
         byte status = dis.readByte();
         if (status != 0) {
@@ -70,15 +77,15 @@ public final class KafkaClient implements Closeable {
         dos.flush();
         DataInputStream dis = sendRpc(baos.toByteArray());
         int count = dis.readInt();
-        List<SegmentLog.LogRecord> out = new ArrayList<>(count);
+        List<SegmentLog.LogRecord> outList = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             long off = dis.readLong();
             long ts = dis.readLong();
             byte[] k = Protocol.readBytes(dis);
             byte[] v = Protocol.readBytes(dis);
-            out.add(new SegmentLog.LogRecord(off, ts, k, v));
+            outList.add(new SegmentLog.LogRecord(off, ts, k, v));
         }
-        return out;
+        return outList;
     }
 
     public void commitOffset(String group, String topic, int partition, long offset) throws IOException {
@@ -102,6 +109,84 @@ public final class KafkaClient implements Closeable {
         dos.writeInt(partition);
         dos.flush();
         return sendRpc(baos.toByteArray()).readLong();
+    }
+
+    public ConsumerGroupCoordinator.JoinResult joinGroup(String group, String topic, String memberId) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        DataOutputStream dos = new DataOutputStream(baos);
+        dos.writeByte(Protocol.OP_JOIN_GROUP);
+        Protocol.writeString(dos, group);
+        Protocol.writeString(dos, topic);
+        Protocol.writeString(dos, memberId);
+        dos.flush();
+        DataInputStream dis = sendRpc(baos.toByteArray());
+        int gen = dis.readInt();
+        String id = Protocol.readString(dis);
+        int count = dis.readInt();
+        List<Integer> parts = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            parts.add(dis.readInt());
+        }
+        return new ConsumerGroupCoordinator.JoinResult(gen, id, parts);
+    }
+
+    public int leaveGroup(String group, String memberId) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        DataOutputStream dos = new DataOutputStream(baos);
+        dos.writeByte(Protocol.OP_LEAVE_GROUP);
+        Protocol.writeString(dos, group);
+        Protocol.writeString(dos, memberId);
+        dos.flush();
+        return sendRpc(baos.toByteArray()).readInt();
+    }
+
+    public ConsumerGroupCoordinator.GroupDescription describeGroup(String group) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        DataOutputStream dos = new DataOutputStream(baos);
+        dos.writeByte(Protocol.OP_DESCRIBE_GROUP);
+        Protocol.writeString(dos, group);
+        dos.flush();
+        DataInputStream dis = sendRpc(baos.toByteArray());
+        String topic = Protocol.readString(dis);
+        int gen = dis.readInt();
+        int memberCount = dis.readInt();
+        Map<String, List<Integer>> assignments = new LinkedHashMap<>();
+        for (int i = 0; i < memberCount; i++) {
+            String member = Protocol.readString(dis);
+            int pCount = dis.readInt();
+            List<Integer> plist = new ArrayList<>(pCount);
+            for (int j = 0; j < pCount; j++) {
+                plist.add(dis.readInt());
+            }
+            assignments.put(member, plist);
+        }
+        int progCount = dis.readInt();
+        List<ConsumerGroupCoordinator.PartitionProgress> progress = new ArrayList<>(progCount);
+        for (int i = 0; i < progCount; i++) {
+            int p = dis.readInt();
+            long committed = dis.readLong();
+            long endOff = dis.readLong();
+            long lag = dis.readLong();
+            progress.add(new ConsumerGroupCoordinator.PartitionProgress(p, committed, endOff, lag));
+        }
+        return new ConsumerGroupCoordinator.GroupDescription(group, topic, gen, assignments, progress);
+    }
+
+    public Map<String, List<Long>> listTopics() throws IOException {
+        byte[] req = new byte[]{Protocol.OP_LIST_TOPICS};
+        DataInputStream dis = sendRpc(req);
+        int count = dis.readInt();
+        Map<String, List<Long>> res = new TreeMap<>();
+        for (int i = 0; i < count; i++) {
+            String name = Protocol.readString(dis);
+            int pCount = dis.readInt();
+            List<Long> ends = new ArrayList<>(pCount);
+            for (int j = 0; j < pCount; j++) {
+                ends.add(dis.readLong());
+            }
+            res.put(name, ends);
+        }
+        return res;
     }
 
     @Override
