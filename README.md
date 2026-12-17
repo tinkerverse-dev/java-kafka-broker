@@ -84,7 +84,7 @@ java -cp build/classes dev.tinkerverse.kafka.BrokerMain --port 9092 --dir kafka-
 
 ### Verification Suites
 
-`TestRunner` runs 7 deterministic suites under `javac -Xlint:all -Werror` and `java -ea`:
+`TestRunner` runs 8 deterministic suites under `javac -Xlint:all -Werror` and `java -ea`:
 
 1. **Protocol unit round-trip**: UTF-8 strings, null/empty arrays, negative length rejection, and truncated `EOFException` handling.
 2. **Segment rolling, CRC32, and recovery**: multi-segment rollover, index lookups, restart recovery, and single-bit corruption rejection.
@@ -93,10 +93,11 @@ java -cp build/classes dev.tinkerverse.kafka.BrokerMain --port 9092 --dir kafka-
 5. **Multi-client NIO concurrency**: 8 concurrent client threads (4 producers writing 400 messages + 4 consumers fetching and committing offsets) over a single `Selector` loop.
 6. **Malformed frames and error handling**: unknown opcodes, truncated bodies, negative field lengths, invalid/oversized outer frame lengths, 1-byte fragmented slow TCP writes, and domain error checks.
 7. **Boundary payloads**: zero-byte records and payloads larger than `maxSegmentBytes`.
+8. **Backpressure, excess members, and corruption guards**: reserved topic rejection (`.`, `..`, `__*`), whitespace-safe offset reload, runtime `CorruptLogException` on negative record lengths, `members > partitions` rebalancing, and multi-megabyte `OP_WRITE` backpressure over a slow-reading TCP socket.
 
 ```text
 java -ea -cp build/classes:build/test-classes dev.tinkerverse.kafka.TestRunner
-java-kafka-broker: 7/7 unit and integration suites passed
+java-kafka-broker: 8/8 unit and integration suites passed
 ```
 
 ## Design Trade-offs

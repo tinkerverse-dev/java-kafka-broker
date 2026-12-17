@@ -354,6 +354,9 @@ public final class TestRunner {
                 expectBrokerError(() -> c.fetch("slow-topic", 0, -1L, 5));
                 expectBrokerError(() -> c.commitOffset("g", "slow-topic", 0, -5L));
                 expectBrokerError(() -> c.ensureTopic("../escape", 1));
+                expectBrokerError(() -> c.ensureTopic(".", 1));
+                expectBrokerError(() -> c.ensureTopic("..", 1));
+                expectBrokerError(() -> c.ensureTopic("__reserved", 1));
                 expectBrokerError(() -> c.joinGroup("g", "missing-topic", "m1"));
             }
         } finally {
@@ -395,6 +398,133 @@ public final class TestRunner {
         }
     }
 
+    private static void testBackpressureExcessMembersAndCorruptionGuards() throws Exception {
+        Path tmp = Files.createTempDirectory("java_kafka_bp_");
+        try {
+            // 1. OffsetStore preserves spaces across reload and rejects negative partition on reset()
+            OffsetStore os1 = new OffsetStore(tmp);
+            os1.commit(" spaced-group ", "orders", 0, 77L);
+            OffsetStore os2 = new OffsetStore(tmp);
+            assert os2.fetch(" spaced-group ", "orders", 0) == 77L : "Group name with spaces must survive reload";
+            boolean resetNegRejected = false;
+            try {
+                os2.reset("spaced", "orders", -1);
+            } catch (IllegalArgumentException expected) {
+                resetNegRejected = true;
+            }
+            assert resetNegRejected : "OffsetStore.reset must reject negative partition";
+
+            // 2. Runtime SegmentLog.readFrom() rejects corrupted klen=-1 with CorruptLogException
+            Path corrDir = tmp.resolve("corrupt-seg");
+            try (SegmentLog seg = new SegmentLog(corrDir, 1024L)) {
+                seg.append("k".getBytes(StandardCharsets.UTF_8), "v".getBytes(StandardCharsets.UTF_8));
+                Path logFile = corrDir.resolve("00000000000000000000.log");
+                byte[] raw = Files.readAllBytes(logFile);
+                raw[16] = (byte) 0xFF;
+                raw[17] = (byte) 0xFF;
+                raw[18] = (byte) 0xFF;
+                raw[19] = (byte) 0xFF;
+                Files.write(logFile, raw);
+                boolean caughtCorrupt = false;
+                try {
+                    seg.readFrom(0L, 1);
+                } catch (SegmentLog.CorruptLogException expected) {
+                    caughtCorrupt = true;
+                }
+                assert caughtCorrupt : "Runtime readFrom must throw CorruptLogException on negative klen";
+            }
+
+            // 3. ConsumerGroupCoordinator with members > partitions (4 members, 2 partitions) + multi-MiB OP_WRITE backpressure
+            Path srvDir = tmp.resolve("srv-bp");
+            try (TopicManager tm = new TopicManager(srvDir, 4L * 1024L * 1024L);
+                 KafkaBrokerServer srv = new KafkaBrokerServer("127.0.0.1", 0, tm, new OffsetStore(srvDir));
+                 KafkaClient client = new KafkaClient("127.0.0.1", srv.port())) {
+                assert client.ensureTopic("narrow", 2) == 2;
+                client.joinGroup("wide-cg", "narrow", "m1");
+                client.joinGroup("wide-cg", "narrow", "m2");
+                client.joinGroup("wide-cg", "narrow", "m3");
+                client.joinGroup("wide-cg", "narrow", "m4");
+                var desc = client.describeGroup("wide-cg");
+                assert desc.assignments().size() == 4;
+                assert desc.assignments().get("m1").equals(List.of(0));
+                assert desc.assignments().get("m2").equals(List.of(1));
+                assert desc.assignments().get("m3").isEmpty();
+                assert desc.assignments().get("m4").isEmpty();
+
+                client.leaveGroup("wide-cg", "m1");
+                var descAfter = client.describeGroup("wide-cg");
+                assert descAfter.assignments().size() == 3;
+                assert descAfter.assignments().get("m2").equals(List.of(0));
+                assert descAfter.assignments().get("m3").equals(List.of(1));
+                assert descAfter.assignments().get("m4").isEmpty();
+
+                // Produce 6 x 256 KiB payloads (~1.5 MiB) into one partition and read with constrained SO_RCVBUF
+                byte[] fixedKey = "bp-key".getBytes(StandardCharsets.UTF_8);
+                byte[] chunk = new byte[256 * 1024];
+                for (int i = 0; i < chunk.length; i++) {
+                    chunk[i] = (byte) ((i * 31 + 7) & 0xFF);
+                }
+                int targetPart = -1;
+                for (int i = 0; i < 6; i++) {
+                    chunk[0] = (byte) i;
+                    var res = client.produce("narrow", fixedKey, chunk);
+                    targetPart = res.partition();
+                }
+
+                try (Socket slowReader = new Socket("127.0.0.1", srv.port())) {
+                    slowReader.setReceiveBufferSize(4096);
+                    slowReader.setSoTimeout(10000);
+                    ByteArrayOutputStream req = new ByteArrayOutputStream();
+                    DataOutputStream rdos = new DataOutputStream(req);
+                    rdos.writeByte(Protocol.OP_FETCH);
+                    Protocol.writeString(rdos, "narrow");
+                    rdos.writeInt(targetPart);
+                    rdos.writeLong(0L);
+                    rdos.writeInt(6);
+                    rdos.flush();
+                    byte[] payload = req.toByteArray();
+
+                    DataOutputStream out = new DataOutputStream(slowReader.getOutputStream());
+                    out.writeInt(payload.length);
+                    out.write(payload);
+                    out.flush();
+
+                    DataInputStream in = new DataInputStream(slowReader.getInputStream());
+                    int respLen = in.readInt();
+                    assert respLen > 1_500_000 : "Expected multi-MiB response frame, got " + respLen;
+                    byte[] respBuf = new byte[respLen];
+                    int readSoFar = 0;
+                    while (readSoFar < respLen) {
+                        int want = Math.min(8192, respLen - readSoFar);
+                        int n = in.read(respBuf, readSoFar, want);
+                        assert n > 0 : "Unexpected EOF during backpressure read";
+                        readSoFar += n;
+                        if ((readSoFar % 262144) < 8192) {
+                            Thread.sleep(2);
+                        }
+                    }
+
+                    DataInputStream rdis = new DataInputStream(new ByteArrayInputStream(respBuf));
+                    assert rdis.readByte() == 0;
+                    int count = rdis.readInt();
+                    assert count == 6 : "Expected 6 large records, got " + count;
+                    for (int i = 0; i < 6; i++) {
+                        assert rdis.readLong() == i;
+                        rdis.readLong();
+                        byte[] rk = Protocol.readBytes(rdis);
+                        byte[] rv = Protocol.readBytes(rdis);
+                        assert rk.length == fixedKey.length;
+                        assert rv.length == 256 * 1024;
+                        assert rv[0] == (byte) i;
+                        assert rv[rv.length - 1] == chunk[chunk.length - 1];
+                    }
+                }
+            }
+        } finally {
+            deleteTree(tmp);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testProtocolUnitRoundTrip();
         testSegmentRollingCrcAndRecovery();
@@ -403,6 +533,7 @@ public final class TestRunner {
         testMultiClientNioConcurrency();
         testMalformedFramesAndErrorHandling();
         testBoundaryAndLargePayloads();
-        System.out.println("java-kafka-broker: 7/7 unit and integration suites passed");
+        testBackpressureExcessMembersAndCorruptionGuards();
+        System.out.println("java-kafka-broker: 8/8 unit and integration suites passed");
     }
 }

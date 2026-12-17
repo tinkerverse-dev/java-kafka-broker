@@ -125,7 +125,11 @@ public final class SegmentLog implements Closeable {
             long ts = header.getLong();
             int klen = header.getInt();
             int vlen = header.getInt();
-            if (klen < 0 || vlen < 0 || pos + 28L + klen + vlen > size) {
+            if (off != seg.baseOffset + count) {
+                throw new CorruptLogException("Unexpected record offset " + off + " (expected " + (seg.baseOffset + count) + ")");
+            }
+            if (klen < 0 || vlen < 0 || klen > Protocol.MAX_FIELD_BYTES || vlen > Protocol.MAX_FIELD_BYTES
+                    || pos + 28L + (long) klen + (long) vlen > size) {
                 throw new CorruptLogException("Invalid record lengths at offset " + off);
             }
 
@@ -162,6 +166,9 @@ public final class SegmentLog implements Closeable {
     public synchronized long append(byte[] key, byte[] value) throws IOException {
         byte[] safeKey = (key == null) ? new byte[0] : key;
         byte[] safeVal = (value == null) ? new byte[0] : value;
+        if (safeKey.length > Protocol.MAX_FIELD_BYTES || safeVal.length > Protocol.MAX_FIELD_BYTES) {
+            throw new IllegalArgumentException("Record key or value exceeds max field bytes");
+        }
 
         Segment active = segments.get(segments.size() - 1);
         long recordSize = 28L + safeKey.length + safeVal.length;
@@ -172,7 +179,7 @@ public final class SegmentLog implements Closeable {
             segments.add(active);
         }
 
-        long offset = nextOffset++;
+        long offset = nextOffset;
         long ts = System.currentTimeMillis();
         int crc = computeCrc(offset, ts, safeKey, safeVal);
 
@@ -192,9 +199,6 @@ public final class SegmentLog implements Closeable {
         while (buf.hasRemaining()) {
             active.logChan.write(buf, recPos + buf.position());
         }
-        active.bytesWritten += recordSize;
-        active.nextOffset = nextOffset;
-
         ByteBuffer idxBuf = ByteBuffer.allocate(8);
         idxBuf.putInt((int) (offset - active.baseOffset));
         idxBuf.putInt((int) recPos);
@@ -203,6 +207,9 @@ public final class SegmentLog implements Closeable {
         while (idxBuf.hasRemaining()) {
             active.idxChan.write(idxBuf, idxPos + idxBuf.position());
         }
+        nextOffset = offset + 1L;
+        active.bytesWritten += recordSize;
+        active.nextOffset = nextOffset;
         return offset;
     }
 
@@ -219,6 +226,9 @@ public final class SegmentLog implements Closeable {
             long size = seg.logChan.size();
             ByteBuffer header = ByteBuffer.allocate(24);
             while (pos < size && result.size() < maxRecords) {
+                if (size - pos < 28L) {
+                    throw new CorruptLogException("Truncated record header at position " + pos);
+                }
                 header.clear();
                 readFully(seg.logChan, header, pos);
                 header.flip();
@@ -226,6 +236,10 @@ public final class SegmentLog implements Closeable {
                 long ts = header.getLong();
                 int klen = header.getInt();
                 int vlen = header.getInt();
+                if (klen < 0 || vlen < 0 || klen > Protocol.MAX_FIELD_BYTES || vlen > Protocol.MAX_FIELD_BYTES
+                        || pos + 28L + (long) klen + (long) vlen > size) {
+                    throw new CorruptLogException("Invalid record lengths while reading offset " + off);
+                }
                 ByteBuffer body = ByteBuffer.allocate(klen + vlen + 4);
                 readFully(seg.logChan, body, pos + 24L);
                 body.flip();

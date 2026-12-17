@@ -38,15 +38,17 @@ public final class TopicManager implements Closeable {
     }
 
     private static void validateTopicName(String topic) {
-        if (topic == null || topic.isEmpty()) {
-            throw new IllegalArgumentException("Topic name must not be empty");
+        if (topic == null || topic.isEmpty() || topic.length() > 249) {
+            throw new IllegalArgumentException("Invalid topic name length");
         }
-        if (topic.contains("..") || topic.contains("/") || topic.contains("\\")) {
-            throw new IllegalArgumentException("Illegal topic name: " + topic);
+        if (topic.equals(".") || topic.equals("..") || topic.startsWith("__") || topic.contains("..")) {
+            throw new IllegalArgumentException("Illegal or reserved topic name: " + topic);
         }
         for (int i = 0; i < topic.length(); i++) {
             char c = topic.charAt(i);
-            if (c < 33 || c > 126) {
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            if (!ok) {
                 throw new IllegalArgumentException("Illegal character in topic name: " + topic);
             }
         }

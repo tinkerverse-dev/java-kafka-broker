@@ -43,10 +43,9 @@ public final class OffsetStore {
             return;
         }
         for (String line : Files.readAllLines(filePath, StandardCharsets.UTF_8)) {
-            String trimmed = line.trim();
-            if (trimmed.isEmpty()) continue;
-            String[] parts = trimmed.split("\t");
-            if (parts.length == 4) {
+            if (line.isEmpty()) continue;
+            String[] parts = line.split("\t", -1);
+            if (parts.length == 4 && !parts[0].isEmpty() && !parts[1].isEmpty()) {
                 offsets.put(makeKey(parts[0], parts[1], Integer.parseInt(parts[2])), Long.parseLong(parts[3]));
             }
         }
@@ -105,6 +104,9 @@ public final class OffsetStore {
     public synchronized void reset(String group, String topic, int partition) throws IOException {
         validateToken("group", group);
         validateToken("topic", topic);
+        if (partition < 0) {
+            throw new IllegalArgumentException("partition must be >= 0");
+        }
         offsets.remove(makeKey(group, topic, partition));
         flushAtomically();
     }

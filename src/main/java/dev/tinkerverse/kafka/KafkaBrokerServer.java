@@ -183,8 +183,19 @@ public final class KafkaBrokerServer implements Closeable {
                     long offset = dis.readLong();
                     int maxRec = dis.readInt();
                     List<SegmentLog.LogRecord> recs = topics.fetch(topic, partition, offset, maxRec);
-                    dos.writeInt(recs.size());
+                    int fitCount = 0;
+                    long approxBytes = 5L; // 1B status + 4B count
                     for (SegmentLog.LogRecord r : recs) {
+                        long recWire = 24L + r.key().length + r.value().length;
+                        if (fitCount > 0 && approxBytes + recWire > Protocol.MAX_FRAME_BYTES) {
+                            break;
+                        }
+                        approxBytes += recWire;
+                        fitCount++;
+                    }
+                    dos.writeInt(fitCount);
+                    for (int i = 0; i < fitCount; i++) {
+                        SegmentLog.LogRecord r = recs.get(i);
                         dos.writeLong(r.offset());
                         dos.writeLong(r.timestamp());
                         Protocol.writeBytes(dos, r.key());
