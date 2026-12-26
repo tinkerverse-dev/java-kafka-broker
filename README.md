@@ -1,5 +1,8 @@
 # java-kafka-broker
 
+[![CI](https://github.com/tinkerverse-dev/java-kafka-broker/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/java-kafka-broker/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A durable Kafka-style distributed commit-log broker implemented in pure Java 21 LTS using only the JDK standard library (`java.nio.channels`, `java.util.zip.CRC32`). Records are appended to CRC32-verified segmented `.log` and `.index` files, routed across topic partitions by FNV-1a key hash or round-robin, coordinated across consumer groups with generation-based rebalancing and lag tracking, and served over a non-blocking `Selector` TCP event loop.
 
 ## Architecture
